@@ -160,6 +160,12 @@ class DownloadForegroundService : Service() {
             tempDir = StorageHelper.createTaskTempDir(this, task.id)
             val request = buildYoutubeDlRequest(task, tempDir)
             var lastNotificationUpdate = 0L
+            var currentItemIndex = 0
+            var totalItems = 1
+            val savedFilePaths = ConcurrentHashMap.newKeySet<String>()
+            var lastSavedUri: String? = null
+            var lastSavedMime: String? = null
+            var lastSavedTitle: String? = null
 
             val response = YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
                 val cleanLine = line.trim()
@@ -176,6 +182,31 @@ class DownloadForegroundService : Service() {
                     }
                 }
 
+                // Detectar progreso de playlist: "[download] Downloading item 7 of 74"
+                val playlistMatch = PLAYLIST_ITEM_REGEX.find(cleanLine)
+                if (playlistMatch != null) {
+                    val idx = playlistMatch.groupValues[1].toIntOrNull()
+                    val total = playlistMatch.groupValues[2].toIntOrNull()
+                    if (idx != null && total != null) {
+                        // Al iniciar el siguiente item, guardar los archivos ya completados del anterior
+                        if (idx > currentItemIndex && currentItemIndex > 0) {
+                            val activeTempDir = tempDir
+                            if (activeTempDir != null) {
+                                serviceScope.launch {
+                                    flushCompletedFiles(
+                                        app = app,
+                                        task = task,
+                                        tempDir = activeTempDir,
+                                        alreadySaved = savedFilePaths
+                                    )
+                                }
+                            }
+                        }
+                        currentItemIndex = idx
+                        totalItems = total
+                    }
+                }
+
                 val parsedPct = extractPercent(cleanLine)
                 val effectivePct = when {
                     progress > 0f -> progress.coerceIn(0f, 100f)
@@ -184,7 +215,13 @@ class DownloadForegroundService : Service() {
                 }
                 val speed = extractSpeed(cleanLine)
                 val eta = formatEta(etaInSeconds)
-                val stageMessage = resolveStageMessage(cleanLine, effectivePct)
+                val rawStage = resolveStageMessage(cleanLine, effectivePct)
+                val itemPrefix = if (currentItemIndex > 0 && totalItems > 1) {
+                    "[$currentItemIndex/$totalItems] "
+                } else {
+                    ""
+                }
+                val stageMessage = rawStage?.let { "$itemPrefix$it" }
 
                 DownloadStateHolder.updateTask(task.id) { current ->
                     if (current.status == DownloadStatus.CANCELLED) current
@@ -206,13 +243,17 @@ class DownloadForegroundService : Service() {
                     lastNotificationUpdate = now
                     val shownPct = if (effectivePct > 0f) effectivePct.toInt() else 0
                     val details = buildString {
-                        append(stageMessage ?: "Procesando...")
+                        append(stageMessage ?: "${itemPrefix}Procesando...")
                         if (speed.isNotBlank()) append(" • $speed")
                         if (eta.isNotBlank()) append(" • $eta")
                     }
                     updateNotification(
                         buildNotification(
-                            title = "Descargando (${task.format.name})",
+                            title = if (totalItems > 1) {
+                                "Descargando ${task.format.name} ($currentItemIndex/$totalItems)"
+                            } else {
+                                "Descargando (${task.format.name})"
+                            },
                             text = details,
                             progress = shownPct,
                             indeterminate = effectivePct <= 0f,
@@ -223,6 +264,8 @@ class DownloadForegroundService : Service() {
             }
 
             if (cancelledIds.contains(task.id)) {
+                // Guardar lo que ya alcanzó a terminarse antes de cancelar
+                flushCompletedFiles(app, task, tempDir, savedFilePaths)
                 DownloadStateHolder.updateTask(task.id) {
                     it.copy(status = DownloadStatus.CANCELLED, statusMessage = "Cancelada")
                 }
@@ -236,61 +279,22 @@ class DownloadForegroundService : Service() {
                 synchronized(logBuffer) { logBuffer.appendLine(response.err) }
             }
 
-            val mediaFiles = StorageHelper.findDownloadedMediaFiles(tempDir, task.format)
-            if (mediaFiles.isEmpty()) {
-                throw IllegalStateException("No se encontró ningún archivo descargado en la carpeta temporal.")
-            }
-
             DownloadStateHolder.updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.MOVING,
                     progress = 100f,
-                    statusMessage = "Guardando en destino..."
-                )
-            }
-            updateNotification(
-                buildNotification(
-                    title = "Guardando archivo...",
-                    text = mediaFiles.first().name,
-                    progress = 100,
-                    indeterminate = true,
-                    cancelTaskId = null
-                )
-            )
-
-            val safUri = DownloadStateHolder.settings.value.customSafTreeUri
-            var lastSavedUri: String? = null
-            var lastMime: String? = null
-            var lastTitle: String? = null
-
-            for (file in mediaFiles) {
-                val saved = StorageHelper.saveToDestination(
-                    context = this,
-                    sourceFile = file,
-                    format = task.format,
-                    customSafTreeUri = safUri
-                )
-                lastSavedUri = saved.uri.toString()
-                lastMime = saved.mimeType
-                lastTitle = saved.displayName
-
-                app.preferences.addHistoryItem(
-                    DownloadHistoryItem(
-                        id = UUID.randomUUID().toString(),
-                        title = saved.displayName,
-                        url = task.url,
-                        format = task.format,
-                        quality = task.quality,
-                        uriString = saved.uri.toString(),
-                        mimeType = saved.mimeType,
-                        fileSizeBytes = saved.sizeBytes,
-                        downloadedAt = System.currentTimeMillis()
-                    )
+                    statusMessage = "Guardando archivos finales..."
                 )
             }
 
-            val summary = if (mediaFiles.size > 1) {
-                "Completada (${mediaFiles.size} archivos)"
+            val remainingSaved = flushCompletedFiles(app, task, tempDir, savedFilePaths)
+            val totalSaved = savedFilePaths.size
+            if (totalSaved == 0 && remainingSaved == 0) {
+                throw IllegalStateException("No se encontró ningún archivo descargado en la carpeta temporal.")
+            }
+
+            val summary = if (totalSaved > 1) {
+                "Completada ($totalSaved archivos)"
             } else {
                 "Completada"
             }
@@ -301,14 +305,11 @@ class DownloadForegroundService : Service() {
                     progress = 100f,
                     speedText = "",
                     etaText = "",
-                    statusMessage = summary,
-                    title = lastTitle,
-                    outputUri = lastSavedUri,
-                    mimeType = lastMime
+                    statusMessage = summary
                 )
             }
 
-            showResultNotification("Descarga completada", lastTitle ?: task.url, task.id.hashCode())
+            showResultNotification("Descarga completada", summary, task.id.hashCode())
         } catch (e: Exception) {
             if (cancelledIds.contains(task.id)) {
                 DownloadStateHolder.updateTask(task.id) {
@@ -346,21 +347,83 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private suspend fun flushCompletedFiles(
+        app: YtDlpApp,
+        task: DownloadTask,
+        tempDir: File,
+        alreadySaved: MutableSet<String>
+    ): Int {
+        val targetExt = if (task.format == MediaFormat.MP3) "mp3" else "mp4"
+        val candidates = StorageHelper.findDownloadedMediaFiles(tempDir, task.format)
+            .filter { file ->
+                file.extension.equals(targetExt, ignoreCase = true) &&
+                    file.length() > 0L &&
+                    !file.name.endsWith(".part") &&
+                    !file.name.endsWith(".ytdl") &&
+                    alreadySaved.add(file.absolutePath)
+            }
+
+        if (candidates.isEmpty()) return 0
+        val safUri = DownloadStateHolder.settings.value.customSafTreeUri
+        var savedCount = 0
+
+        for (file in candidates) {
+            runCatching {
+                val saved = StorageHelper.saveToDestination(
+                    context = this,
+                    sourceFile = file,
+                    format = task.format,
+                    customSafTreeUri = safUri
+                )
+                savedCount++
+                file.delete()
+
+                app.preferences.addHistoryItem(
+                    DownloadHistoryItem(
+                        id = UUID.randomUUID().toString(),
+                        title = saved.displayName,
+                        url = task.url,
+                        format = task.format,
+                        quality = task.quality,
+                        uriString = saved.uri.toString(),
+                        mimeType = saved.mimeType,
+                        fileSizeBytes = saved.sizeBytes,
+                        downloadedAt = System.currentTimeMillis()
+                    )
+                )
+
+                DownloadStateHolder.updateTask(task.id) { current ->
+                    current.copy(
+                        title = saved.displayName,
+                        outputUri = saved.uri.toString(),
+                        mimeType = saved.mimeType
+                    )
+                }
+            }.onFailure {
+                // Permitir reintentar al final si el archivo aún estaba siendo escrito por FFmpeg
+                alreadySaved.remove(file.absolutePath)
+            }
+        }
+        return savedCount
+    }
+
     private fun buildYoutubeDlRequest(task: DownloadTask, tempDir: File): YoutubeDLRequest {
         return YoutubeDLRequest(task.url).apply {
             addOption("-o", "${tempDir.absolutePath}/%(title).120B [%(id)s].%(ext)s")
             addOption("--newline")
             addOption("--progress")
             addOption("--force-ipv4")
-            addOption("--socket-timeout", "20")
-            addOption("--retries", "3")
-            addOption("--fragment-retries", "3")
+            addOption("--socket-timeout", "15")
+            addOption("--retries", "5")
+            addOption("--fragment-retries", "5")
+            addOption("--retry-sleep", "2")
             addOption("--no-mtime")
             addOption("--restrict-filenames")
             if (!task.allowPlaylist) {
                 addOption("--no-playlist")
             } else {
                 addOption("--yes-playlist")
+                addOption("--ignore-errors")
             }
 
             when (task.format) {
@@ -380,9 +443,13 @@ class DownloadForegroundService : Service() {
                 MediaFormat.MP3 -> {
                     addOption("-x")
                     addOption("--audio-format", "mp3")
-                    addOption("--audio-quality", "0")
+                    // Calidad VBR ~190kbps: excelente calidad en celular, más rápida y liviana que -q 0
+                    addOption("--audio-quality", "2")
                     addOption("--embed-metadata")
                     addOption("--embed-thumbnail")
+                    // Convertir carátula a JPG liviano en vez de PNG gigante (mucho más rápido y menos peso)
+                    addOption("--convert-thumbnails", "jpg")
+                    addOption("--ppa", "ThumbnailsConvertor+ffmpeg_o:-q:v 4")
                 }
             }
         }
@@ -570,6 +637,7 @@ class DownloadForegroundService : Service() {
         private const val UPDATE_NOTIF_ID = 1002
         private val SPEED_REGEX = Regex("\\d+(?:\\.\\d+)?[KMG]?iB/s")
         private val PERCENT_REGEX = Regex("(\\d{1,3}(?:\\.\\d+)?)%")
+        private val PLAYLIST_ITEM_REGEX = Regex("Downloading item\\s+(\\d+)\\s+of\\s+(\\d+)", RegexOption.IGNORE_CASE)
 
         fun enqueue(
             context: Context,
