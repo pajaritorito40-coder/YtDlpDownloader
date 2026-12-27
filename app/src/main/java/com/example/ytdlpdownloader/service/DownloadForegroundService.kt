@@ -162,37 +162,51 @@ class DownloadForegroundService : Service() {
             var lastNotificationUpdate = 0L
 
             val response = YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
-                if (line.isNotBlank()) {
+                val cleanLine = line.trim()
+                val snapshotLog = if (cleanLine.isNotBlank()) {
                     synchronized(logBuffer) {
-                        logBuffer.appendLine(line)
+                        logBuffer.appendLine(cleanLine)
+                        val text = logBuffer.toString()
+                        if (text.length > 6000) text.takeLast(6000) else text
+                    }
+                } else {
+                    synchronized(logBuffer) {
+                        val text = logBuffer.toString()
+                        if (text.length > 6000) text.takeLast(6000) else text
                     }
                 }
-                val pct = progress.coerceIn(0f, 100f)
-                val speed = extractSpeed(line)
+
+                val parsedPct = extractPercent(cleanLine)
+                val effectivePct = when {
+                    progress > 0f -> progress.coerceIn(0f, 100f)
+                    parsedPct != null -> parsedPct.coerceIn(0f, 100f)
+                    else -> -1f
+                }
+                val speed = extractSpeed(cleanLine)
                 val eta = formatEta(etaInSeconds)
+                val stageMessage = resolveStageMessage(cleanLine, effectivePct)
 
                 DownloadStateHolder.updateTask(task.id) { current ->
                     if (current.status == DownloadStatus.CANCELLED) current
-                    else current.copy(
-                        status = DownloadStatus.RUNNING,
-                        progress = pct,
-                        speedText = speed.ifBlank { current.speedText },
-                        etaText = eta.ifBlank { current.etaText },
-                        statusMessage = if (line.contains("Merging", ignoreCase = true) ||
-                            line.contains("ExtractAudio", ignoreCase = true)
-                        ) {
-                            "Procesando con FFmpeg..."
-                        } else {
-                            "Descargando ${pct.toInt()}%"
-                        }
-                    )
+                    else {
+                        val nextProgress = if (effectivePct > 0f) effectivePct else current.progress
+                        current.copy(
+                            status = DownloadStatus.RUNNING,
+                            progress = nextProgress,
+                            speedText = speed.ifBlank { current.speedText },
+                            etaText = eta.ifBlank { current.etaText },
+                            statusMessage = stageMessage ?: current.statusMessage,
+                            liveLog = snapshotLog
+                        )
+                    }
                 }
 
                 val now = System.currentTimeMillis()
                 if (now - lastNotificationUpdate > 450L) {
                     lastNotificationUpdate = now
+                    val shownPct = if (effectivePct > 0f) effectivePct.toInt() else 0
                     val details = buildString {
-                        append("${pct.toInt()}%")
+                        append(stageMessage ?: "Procesando...")
                         if (speed.isNotBlank()) append(" • $speed")
                         if (eta.isNotBlank()) append(" • $eta")
                     }
@@ -200,8 +214,8 @@ class DownloadForegroundService : Service() {
                         buildNotification(
                             title = "Descargando (${task.format.name})",
                             text = details,
-                            progress = pct.toInt(),
-                            indeterminate = pct <= 0f,
+                            progress = shownPct,
+                            indeterminate = effectivePct <= 0f,
                             cancelTaskId = task.id
                         )
                     )
@@ -335,6 +349,12 @@ class DownloadForegroundService : Service() {
     private fun buildYoutubeDlRequest(task: DownloadTask, tempDir: File): YoutubeDLRequest {
         return YoutubeDLRequest(task.url).apply {
             addOption("-o", "${tempDir.absolutePath}/%(title).120B [%(id)s].%(ext)s")
+            addOption("--newline")
+            addOption("--progress")
+            addOption("--force-ipv4")
+            addOption("--socket-timeout", "20")
+            addOption("--retries", "3")
+            addOption("--fragment-retries", "3")
             addOption("--no-mtime")
             addOption("--restrict-filenames")
             if (!task.allowPlaylist) {
@@ -481,6 +501,34 @@ class DownloadForegroundService : Service() {
         )
     }
 
+    private fun extractPercent(line: String): Float? {
+        val match = PERCENT_REGEX.find(line) ?: return null
+        return match.groupValues[1].toFloatOrNull()
+    }
+
+    private fun resolveStageMessage(line: String, effectivePct: Float): String? {
+        if (effectivePct > 0f && line.contains("[download]", ignoreCase = true)) {
+            return "Descargando ${effectivePct.toInt()}%"
+        }
+        return when {
+            line.contains("ERROR:", ignoreCase = true) -> line.take(120)
+            line.contains("[EmbedThumbnail]", ignoreCase = true) ||
+                line.contains("ThumbnailsConvertor", ignoreCase = true) -> "Incrustando carátula..."
+            line.contains("[Metadata]", ignoreCase = true) -> "Agregando metadatos..."
+            line.contains("[ExtractAudio]", ignoreCase = true) -> "Convirtiendo a MP3..."
+            line.contains("[Merger]", ignoreCase = true) ||
+                line.contains("Merging formats", ignoreCase = true) -> "Uniendo video y audio..."
+            line.contains("Downloading webpage", ignoreCase = true) ||
+                line.contains("Extracting URL", ignoreCase = true) ||
+                line.contains("player API", ignoreCase = true) -> "Obteniendo información del video..."
+            line.contains("[info]", ignoreCase = true) -> "Preparando descarga..."
+            line.contains("Destination:", ignoreCase = true) -> "Iniciando archivo..."
+            line.contains("Got error", ignoreCase = true) ||
+                line.contains("Retrying", ignoreCase = true) -> "Reintentando conexión..."
+            else -> null
+        }
+    }
+
     private fun extractSpeed(line: String): String {
         val match = SPEED_REGEX.find(line)
         return match?.value?.trim().orEmpty()
@@ -521,6 +569,7 @@ class DownloadForegroundService : Service() {
         private const val FOREGROUND_NOTIF_ID = 1001
         private const val UPDATE_NOTIF_ID = 1002
         private val SPEED_REGEX = Regex("\\d+(?:\\.\\d+)?[KMG]?iB/s")
+        private val PERCENT_REGEX = Regex("(\\d{1,3}(?:\\.\\d+)?)%")
 
         fun enqueue(
             context: Context,

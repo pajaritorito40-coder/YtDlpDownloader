@@ -46,6 +46,7 @@ data class DownloadTask(
     val outputUri: String? = null,
     val mimeType: String? = null,
     val errorLog: String? = null,
+    val liveLog: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 

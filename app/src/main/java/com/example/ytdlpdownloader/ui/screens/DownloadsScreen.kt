@@ -128,7 +128,9 @@ fun DownloadsScreen(
                     task = task,
                     onCancel = { onCancelTask(task.id) },
                     onRemove = { onRemoveTask(task.id) },
-                    onShowLog = { logDialogText = task.errorLog },
+                    onShowLog = {
+                        logDialogText = task.errorLog?.takeIf { it.isNotBlank() } ?: task.liveLog
+                    },
                     onOpen = {
                         task.outputUri?.let { uri ->
                             openMediaUri(context, uri, task.mimeType ?: "*/*")
@@ -206,10 +208,14 @@ private fun TaskCard(
             }
 
             if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.MOVING) {
-                LinearProgressIndicator(
-                    progress = { (task.progress / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (task.progress > 0f && task.status == DownloadStatus.RUNNING) {
+                    LinearProgressIndicator(
+                        progress = { (task.progress / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
 
             val meta = buildString {
@@ -226,6 +232,13 @@ private fun TaskCard(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 when (task.status) {
                     DownloadStatus.QUEUED, DownloadStatus.RUNNING -> {
+                        if (task.liveLog.isNotBlank()) {
+                            TextButton(onClick = onShowLog) {
+                                Icon(Icons.Default.BugReport, contentDescription = null)
+                                Spacer(Modifier.padding(2.dp))
+                                Text("Ver log")
+                            }
+                        }
                         TextButton(onClick = onCancel) {
                             Icon(Icons.Default.Cancel, contentDescription = null)
                             Spacer(Modifier.padding(2.dp))
