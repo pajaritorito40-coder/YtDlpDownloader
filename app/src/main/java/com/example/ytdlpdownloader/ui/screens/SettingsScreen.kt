@@ -130,7 +130,7 @@ fun SettingsScreen(
                 Text("Destino de descargas", style = MaterialTheme.typography.titleMedium)
                 Text(
                     text = if (settings.customSafTreeUri == null) {
-                        "Predeterminado (MediaStore): Downloads/YtDlp y Music/YtDlp"
+                        "Predeterminado (MediaStore): Downloads/VeloDrop y Music/VeloDrop"
                     } else {
                         "Carpeta personalizada (SAF): ${settings.customSafLabel ?: settings.customSafTreeUri}"
                     },

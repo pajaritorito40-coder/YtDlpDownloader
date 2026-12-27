@@ -106,7 +106,7 @@ private fun MainAppScaffold(vm: MainViewModel = viewModel()) {
             it.status == DownloadStatus.MOVING
     }
 
-    val titles = listOf("YtDlp Downloader", "Descargas e historial", "Configuración")
+    val titles = listOf("VeloDrop", "Descargas e historial", "Configuración")
 
     Scaffold(
         topBar = {

@@ -35,6 +35,6 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YtDlpDownloader-arm64-debug-apk
+          name: VeloDrop-arm64-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30

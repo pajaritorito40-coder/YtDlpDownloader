@@ -24,7 +24,7 @@ data class SavedMediaResult(
 
 object StorageHelper {
 
-    private const val APP_SUBFOLDER = "YtDlp"
+    private const val APP_SUBFOLDER = "VeloDrop"
 
     fun createTaskTempDir(context: Context, taskId: String): File {
         val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
